@@ -28,7 +28,7 @@ void LogInit(HMODULE selfMod) {
     snprintf(path, sizeof(path), "%sdl1_hp_damage.log", g_modDir);
     g_logFile = fopen(path, "w");
     if (g_logFile) {
-        fprintf(g_logFile, "DL1 Enemy HP & Damage Numbers v1.0.1\n");
+        fprintf(g_logFile, "DL1 Enemy HP & Damage Numbers v1.1.0\n");
         fflush(g_logFile);
     }
 }
