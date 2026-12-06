@@ -1,7 +1,7 @@
 ====================================================================
-  Enemy Health Bar Numbers & Floating Damage Numbers (v1.0.1)
-  消逝的光芒 1 - 敌人血条精确数值 & 攻击伤害飘字模组 (v1.0.1)
-  for Dying Light 1 (Steam 1.55, x64) | Built-in EN / 简体中文
+  Enemy Health Bar Numbers & Floating Damage Numbers (v1.1.0)
+  消逝的光芒 1 - 敌人血条精确数值 & 攻击伤害飘字模组 (v1.1.0)
+  for Dying Light 1 (Steam / Epic / GOG, x64) | Built-in EN / 简体中文
 ====================================================================
 
 [ENGLISH]

@@ -6,15 +6,15 @@
 
 <p align="center">
   <a href="https://www.nexusmods.com/dyinglight/mods/1810">
-    <img src="https://img.shields.io/badge/Nexus%20Mods-Download%20v1.0.1-da8e35?style=for-the-badge" alt="Nexus Mods">
+    <img src="https://img.shields.io/badge/Nexus%20Mods-Download%20v1.1.0-da8e35?style=for-the-badge" alt="Nexus Mods">
   </a>
   <a href="LICENSE">
     <img src="https://img.shields.io/badge/License-MIT-blue?style=for-the-badge" alt="MIT License">
   </a>
-  <img src="https://img.shields.io/badge/Game-Dying%20Light%201.55%20(Steam%20x64)-success?style=for-the-badge" alt="Dying Light 1.55">
+  <img src="https://img.shields.io/badge/Game-Dying%20Light%20(Steam%20%7C%20Epic%20%7C%20GOG%20x64)-success?style=for-the-badge" alt="Dying Light">
 </p>
 
-A lightweight, native **DirectX 11 overlay mod** for **Dying Light (Steam 1.55, 64-bit)** that displays **exact enemy HP numbers** (`HP / MaxHP`) on sleek RPG health bars and **animated floating damage numbers** whenever you hit an enemy.
+A lightweight, native **DirectX 11 overlay mod** for **Dying Light (64-bit — Steam / Epic Games / GOG)** that displays **exact enemy HP numbers** (`HP / MaxHP`) on sleek RPG health bars and **animated floating damage numbers** whenever you hit an enemy.
 
 - **Built-in Bilingual Support (EN / 简体中文)**: Automatically detects your Windows UI language, or override via `language=auto|en|zh` in `dl1_hp_damage.ini`.
 - **Zero Conflicts**: Loaded via a clean `winmm.dll` proxy — no `.pak` edits, fully compatible with **ReShade** (`dxgi.dll`), **crinloader** (`dsound.dll`), **DLMM**, and all weapon/gameplay mods.
@@ -71,16 +71,15 @@ pwsh -NoProfile -File build.ps1
 pwsh -NoProfile -File build.ps1 -Install
 
 # Build and package a clean Nexus Mods release zip into release/
-pwsh -NoProfile -File package_release.ps1 -Version "1.0.1"
+pwsh -NoProfile -File package_release.ps1 -Version "1.1.0"
 ```
 
 ## Architecture Overview
 
 1. **Dynamic `winmm.dll` Proxy (`src/winmm_proxy.cpp`, `src/winmm_stubs.asm`)**: Resolves all 180 exports from `GetSystemDirectoryW()\winmm.dll` at runtime and forwards them with zero-overhead MASM64 jump stubs.
-2. **Game Hooks & Projection (`src/game_hooks.cpp`)**:
-   - Hooks `CHudEnemyHpItem::Update` (`gamedll_x64_rwdi.dll + 0x5d0740`, with exact prologue verification) and enables `HudEnemyHp` at `0x5d0d91` if vanilla (no crinloader).
-   - Hooks `IControlObject::TakeDamage` (dynamically resolved via `GetProcAddress` on `engine_x64_rwdi.dll`), resolves `CAI*` via `*(*(controlObj + 0x8) + 0xa0)` validated by `HealthModule::owner == enemy`, and polls `(enemy + 0x350)->vtable[0x40]` (`IsDead()`) every frame under SEH guards.
-   - Projects 3D world head coordinates via `IBaseCamera::GetCombinedMatrix`.
+2. **Dynamic RTTI + Structural Game Hooks (`src/game_hooks.cpp`, `src/hook.cpp`)**:
+   - Zero hardcoded `gamedll_x64_rwdi.dll` RVAs: locates `HudEnemyHp` via MSVC x64 RTTI, walks `HudEnemyHp::OnUpdate` -> `UpdateEnemyBars` -> `HudEnemyHpBar::Update` -> `CHudEnemyHpItem::Update` to dynamically resolve hook targets, the `HudEnemyHp` standalone enable patch (preserving existing crinloader patches), the `g_pGame` camera chain, and AI struct offsets (`IsDead()`, `HealthModule`, head anchor).
+   - Resolves `IBaseCamera::GetCombinedMatrix`, `IBaseCamera::GetPosition`, `IUIElement::SetVisible`, and `IControlObject::TakeDamage` directly from `engine_x64_rwdi.dll` exports, using an x64 prologue instruction-length decoder to safely install inline detours across Steam / Epic / GOG builds.
 3. **Pure D3D11 2D Renderer (`src/d3d11_renderer.cpp`)**:
    - Does not require `D3D11_CREATE_DEVICE_BGRA_SUPPORT` (Dying Light creates its D3D11 device with `Flags = 0`).
    - Rasterizes `Segoe UI Bold` (ASCII) + `Microsoft YaHei UI Bold` (CJK toast glyphs) via GDI into a single `512x512` RGBA8 atlas and renders all bars & outlined text in a single batched draw call with full D3D11 pipeline state backup/restore.
