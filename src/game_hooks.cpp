@@ -6,6 +6,14 @@
 #include <cstdio>
 #include <cstring>
 #include <algorithm>
+#include <atomic>
+
+// Hook callbacks can arrive between Present calls, including during device loss.
+static std::atomic<unsigned> s_hud{0}, s_damage{0}, s_resolved{0}, s_hits{0}, s_spawned{0};
+BowEvents TakeBowEvents() {
+    return {s_hud.exchange(0), s_damage.exchange(0), s_resolved.exchange(0),
+            s_hits.exchange(0), s_spawned.exchange(0)};
+}
 
 // ---- Engine & GameDLL types ----
 using FnGetCombinedMatrix = const Mtx44* (__fastcall*)(void* cam);
@@ -55,6 +63,7 @@ static void SpawnDamagePopupLocked(const Vec3& headPos, float dealt, float maxHP
         g_popups.erase(g_popups.begin());
     }
     g_popups.push_back(pop);
+    ++s_spawned;
 }
 
 static double GetNowSeconds() {
@@ -236,6 +245,7 @@ static bool ResolveEnemyFromControlObj(void* controlObj, uintptr_t& outEnemy,
 static void __fastcall HkHudEnemyHpUpdate(void* item, void* enemyPtr, float curHP, float maxHP,
                                           float curArmor, float maxArmor, int level) {
     auto orig = reinterpret_cast<FnHudEnemyHpUpdate>(g_hookHudHp.trampoline);
+    ++s_hud;
 
     if (enemyPtr && maxHP > 0.0f && std::isfinite(curHP) && std::isfinite(maxHP)) {
         uintptr_t enemy = reinterpret_cast<uintptr_t>(enemyPtr);
@@ -293,6 +303,8 @@ static void __fastcall HkTakeDamage(void* controlObj, const void* dmgInfo) {
     float hpBefore = 0.0f;
     float maxHPBefore = 0.0f;
     bool isEnemyAI = ResolveEnemyFromControlObj(controlObj, enemy, hpBefore, maxHPBefore);
+    ++s_damage;
+    if (isEnemyAI) ++s_resolved;
 
     orig(controlObj, dmgInfo);
 
@@ -308,6 +320,7 @@ static void __fastcall HkTakeDamage(void* controlObj, const void* dmgInfo) {
 
         float dealt = hpBefore - hpAfter;
         if (dealt >= g_cfg.minDamage || deadNow) {
+            ++s_hits;
             Vec3 pos = {0, 0, 0};
             bool hasPos = SafeGetEnemyHeadPos(enemy, pos);
             double now = GetNowSeconds();
