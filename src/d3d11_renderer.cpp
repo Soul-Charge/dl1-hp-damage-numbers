@@ -563,45 +563,6 @@ static Color HealthColor(float ratio, float alpha) {
     return {0.92f, 0.26f, 0.26f, alpha};                    // Crimson red
 }
 
-// Present thread only. Count actual projection attempts separately for each layer.
-struct BowWindow {
-    unsigned frames{}, ready{}, camera{}, invalid{}, farBars{};
-    unsigned bars{}, barsOK{}, pops{}, popsOK{}, draws{}, mapErrors{};
-    size_t enemies{}, popups{};
-};
-static BowWindow diag;
-static unsigned marker = 0;
-static char diagLine[128] = "BOW DIAG   F8 = mark";
-
-static void UpdateBowWindow() {
-    static ULONGLONG start = GetTickCount64();
-    static bool held = false;
-    const bool down = (GetAsyncKeyState(VK_F8) & 0x8000) != 0;
-    const bool mark = down && !held;
-    held = down;
-    const auto now = GetTickCount64();
-    if (!mark && now - start < 1000) return;
-    const auto ev = TakeBowEvents();
-    LogPrintf("BOW segment=%u ms=%llu enabled=%d barsOn=%d popsOn=%d frames=%u ready=%u cam=%u invalid=%u "
-              "hud=%u damage=%u resolved=%u hits=%u spawned=%u peakEnemies=%zu peakPops=%zu "
-              "far=%u barProj=%u/%u popProj=%u/%u drawCalls=%u mapErrors=%u "
-              "scans=%u targets=%u aim=%u rosterHits=%u candidates=%u blocked=%u picked=%u",
-              marker, now-start, g_cfg.enabled, g_cfg.showHealthBar, g_cfg.showDamageNumbers,
-              diag.frames, diag.ready, diag.camera, diag.invalid, ev.hud, ev.damage,
-              ev.resolved, ev.hits, ev.spawned, diag.enemies, diag.popups, diag.farBars,
-              diag.barsOK, diag.bars, diag.popsOK, diag.pops, diag.draws, diag.mapErrors,
-              ev.scans, ev.targets, ev.fallback, ev.deltas, ev.candidates, ev.blocked, ev.picked);
-    if (mark) {
-        ++marker;
-        LogPrintf("BOW MARK %u", marker);
-    }
-    snprintf(diagLine, sizeof(diagLine), "BOW #%u  Aim %u/%u  Enemy %zu  Spawn %u  Bar %u/%u  Pop %u/%u",
-             marker, ev.fallback, ev.scans, diag.enemies, ev.spawned,
-             diag.barsOK, diag.bars, diag.popsOK, diag.pops);
-    diag = {};
-    start = now;
-}
-
 static void RenderOverlayContent(const FrameSnapshot& snap, float dt) {
     g_verts.clear();
 
@@ -622,12 +583,10 @@ static void RenderOverlayContent(const FrameSnapshot& snap, float dt) {
             float dy = e.worldPos.y - snap.camPos.y;
             float dz = e.worldPos.z - snap.camPos.z;
             float dist = sqrtf(dx * dx + dy * dy + dz * dz);
-            if (dist > g_cfg.maxDistance) { ++diag.farBars; continue; }
+            if (dist > g_cfg.maxDistance) continue;
 
             float sx = 0.0f, sy = 0.0f;
-            ++diag.bars;
             if (!WorldToScreen(snap.viewProj, e.worldPos, g_screenW, g_screenH, sx, sy)) continue;
-            if (std::isfinite(sx) && std::isfinite(sy)) ++diag.barsOK;
 
             // Distance fade & gentle scaling
             float distFade = 1.0f;
@@ -695,9 +654,7 @@ static void RenderOverlayContent(const FrameSnapshot& snap, float dt) {
     if (g_cfg.showDamageNumbers) {
         for (const auto& pop : snap.popups) {
             float sx = 0.0f, sy = 0.0f;
-            ++diag.pops;
             if (!WorldToScreen(snap.viewProj, pop.worldPos, g_screenW, g_screenH, sx, sy)) continue;
-            if (std::isfinite(sx) && std::isfinite(sy)) ++diag.popsOK;
 
             float t = (pop.duration > 0.0f) ? (pop.age / pop.duration) : 1.0f;
             if (t >= 1.0f) continue;
@@ -794,12 +751,12 @@ static void FlushVertices() {
         float cbData[4] = {1.0f / g_screenW, 1.0f / g_screenH, 0.0f, 0.0f};
         memcpy(mapped.pData, cbData, sizeof(cbData));
         g_ctx->Unmap(g_cb, 0);
-    } else ++diag.mapErrors;
+    }
 
     if (SUCCEEDED(g_ctx->Map(g_vb, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
         memcpy(mapped.pData, g_verts.data(), g_verts.size() * sizeof(Vertex2D));
         g_ctx->Unmap(g_vb, 0);
-    } else ++diag.mapErrors;
+    }
 
     // ---- Set overlay pipeline & draw ----
     D3D11_VIEWPORT vp = {0.0f, 0.0f, g_screenW, g_screenH, 0.0f, 1.0f};
@@ -821,7 +778,6 @@ static void FlushVertices() {
     g_ctx->RSSetState(g_raster);
 
     g_ctx->Draw(static_cast<UINT>(g_verts.size()), 0);
-    ++diag.draws;
 
     // ---- Restore D3D11 state ----
     g_ctx->OMSetRenderTargets(1, &prevRTV, prevDSV);
@@ -916,24 +872,11 @@ static HRESULT STDMETHODCALLTYPE HkPresent(IDXGISwapChain* sc, UINT syncInterval
     g_lastFrame = now;
 
     HandleHotkeys();
-    UpdateBowWindow();
-    ++diag.frames;
 
     if (InitDeviceResources(sc)) {
-        ++diag.ready;
         FrameSnapshot snap;
         GameHooksUpdateAndSnapshot(dt, snap);
-        if (snap.hasCamera) {
-            ++diag.camera;
-            for (float v : snap.viewProj.m) {
-                if (!std::isfinite(v)) { ++diag.invalid; break; }
-            }
-        }
-        diag.enemies = (std::max)(diag.enemies, snap.enemies.size());
-        diag.popups = (std::max)(diag.popups, snap.popups.size());
         RenderOverlayContent(snap, dt);
-        // Screen-space heartbeat stays visible even without a valid world camera.
-        DrawTextOutlined(g_screenW * 0.5f, 40.f, diagLine, 0.65f, {0.45f,1.f,0.92f,1.f}, true);
         FlushVertices();
     }
 

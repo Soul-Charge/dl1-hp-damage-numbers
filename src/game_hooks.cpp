@@ -6,19 +6,6 @@
 #include <cstdio>
 #include <cstring>
 #include <algorithm>
-#include <atomic>
-
-// Hook callbacks can arrive between Present calls, including during device loss.
-static std::atomic<unsigned> s_hud{0}, s_damage{0}, s_resolved{0}, s_hits{0}, s_spawned{0};
-static std::atomic<unsigned> s_scans{0}, s_targets{0}, s_fallback{0}, s_deltas{0};
-static std::atomic<unsigned> s_candidates{0}, s_blocked{0}, s_picked{0};
-BowEvents TakeBowEvents() {
-    return {s_hud.exchange(0), s_damage.exchange(0), s_resolved.exchange(0),
-            s_hits.exchange(0), s_spawned.exchange(0), s_scans.exchange(0),
-            s_targets.exchange(0), s_fallback.exchange(0), s_deltas.exchange(0),
-            s_candidates.exchange(0), s_blocked.exchange(0), s_picked.exchange(0)};
-}
-
 // ---- Engine & GameDLL types ----
 using FnGetCombinedMatrix = const Mtx44* (__fastcall*)(void* cam);
 using FnGetCameraPos      = Vec3* (__fastcall*)(void* cam, Vec3* out);
@@ -68,7 +55,6 @@ static void SpawnDamagePopupLocked(const Vec3& headPos, float dealt, float maxHP
         g_popups.erase(g_popups.begin());
     }
     g_popups.push_back(pop);
-    ++s_spawned;
 }
 
 static double GetNowSeconds() {
@@ -258,7 +244,6 @@ static bool ResolveEnemyFromControlObj(void* controlObj, uintptr_t& outEnemy,
 static void __fastcall HkHudEnemyHpUpdate(void* item, void* enemyPtr, float curHP, float maxHP,
                                           float curArmor, float maxArmor, int level) {
     auto orig = reinterpret_cast<FnHudEnemyHpUpdate>(g_hookHudHp.trampoline);
-    ++s_hud;
 
     if (enemyPtr && maxHP > 0.0f && std::isfinite(curHP) && std::isfinite(maxHP)) {
         uintptr_t enemy = reinterpret_cast<uintptr_t>(enemyPtr);
@@ -316,8 +301,6 @@ static void __fastcall HkTakeDamage(void* controlObj, const void* dmgInfo) {
     float hpBefore = 0.0f;
     float maxHPBefore = 0.0f;
     bool isEnemyAI = ResolveEnemyFromControlObj(controlObj, enemy, hpBefore, maxHPBefore);
-    ++s_damage;
-    if (isEnemyAI) ++s_resolved;
 
     orig(controlObj, dmgInfo);
 
@@ -331,7 +314,6 @@ static void __fastcall HkTakeDamage(void* controlObj, const void* dmgInfo) {
 
         float dealt = hpBefore - hpAfter;
         if (dealt >= g_cfg.minDamage || deadNow) {
-            ++s_hits;
             Vec3 pos = {0, 0, 0};
             bool hasPos = SafeGetEnemyHeadPos(enemy, pos);
             double now = GetNowSeconds();
@@ -423,12 +405,11 @@ static void ObserveEnemy(uintptr_t enemy, bool aimed, float hp, float mx,
         e.curHP = hp;
         e.maxHP = (std::max)(e.maxHP, (std::max)(mx, e.displayHP));
         e.worldPos = pos;
-        if (aimed) { e.lastAimedTime = now; ++s_fallback; }
+        if (aimed) e.lastAimedTime = now;
         if (dead) { e.isDead = true; e.deathTime = now; }
         if (loss >= g_cfg.minDamage && now - e.lastPopupTime > 0.04) {
             SpawnDamagePopupLocked(pos, loss, e.maxHP, dead);
             e.lastPopupTime = e.lastDamageTime = now;
-            ++s_deltas;
         }
     }
     ReleaseSRWLockExclusive(&g_stateLock);
@@ -489,8 +470,6 @@ static bool ClearSight(uintptr_t player, const Vec3& cam, Vec3 point) {
 }
 
 static void SampleAimRoster(uintptr_t target) {
-    ++s_scans;
-    if (target) ++s_targets;
     uintptr_t data = 0;
     unsigned count = 0;
     const double now = GetNowSeconds();
@@ -534,13 +513,8 @@ static void SampleAimRoster(uintptr_t target) {
     }
     // Primary aim selection can include an enemy absent from the alternate list.
     float hp = 0, mx = 0;
-    if (best.ai && !SafeIsEnemyDead(best.ai)) {
-        ++s_candidates;
-        if (ClearSight(player, cam, best.point)) {
-            target = best.ai;
-            ++s_picked;
-        } else ++s_blocked;
-    }
+    if (best.ai && !SafeIsEnemyDead(best.ai) && ClearSight(player, cam, best.point))
+        target = best.ai;
     if (target && !foundTarget && SafeReadEnemyHealth(target, hp, mx))
         ObserveEnemy(target, true, hp, mx, hp, now);
 }
@@ -1365,16 +1339,13 @@ bool GameHooksInit() {
 
     s_ray = reinterpret_cast<RayFn>(GetProcAddress(hEngine,
         "?Raytrace@IGSObject@@QEAAEEPEAUSCollision@@AEBVvec3@@AEAV3@GPEAVIControlObject@@IIH@Z"));
-    LogPrintf("BOW playerRoot=+0x%x playerOffset=0x%x ray=%d scaledMax=%d",
-              rvaOf(reinterpret_cast<void*>(g_layout.playerRoot)), g_layout.playerOffset,
-              s_ray != nullptr, g_layout.hasScaledMax);
     if (g_layout.aimRoster && g_layout.resolvedHealthMod) {
         auto fn = g_layout.fnUpdateEnemyBars;
         size_t len = ComputeSafeHookStolenLen(fn, 14, 40);
         if (len >= 14) InstallInlineHook(g_hookBars, fn, &HkBars, len);
     }
-    LogPrintf("BOW aim roster=+0x%x observer=%d",
-              rvaOf(reinterpret_cast<void*>(g_layout.aimRoster)), g_hookBars.installed);
+    if (!g_hookBars.installed || !s_ray || !g_layout.playerRoot)
+        LogPrintf("WARN: Independent crosshair selection unavailable.");
     if (!g_layout.addrGGamePtr) {
         LogPrintf("WARN: Active camera global (g_pGame) not resolved - 3D overlay projection unavailable.");
     }

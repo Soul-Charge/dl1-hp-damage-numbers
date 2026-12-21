@@ -37,13 +37,6 @@ struct DamagePopup {
     bool isKill = false;
 };
 
-struct BowEvents {
-    unsigned hud, damage, resolved, hits, spawned;
-    unsigned scans, targets, fallback, deltas;
-    unsigned candidates, blocked, picked;
-};
-BowEvents TakeBowEvents();
-
 struct FrameSnapshot {
     bool hasCamera = false;
     Mtx44 viewProj = {};
