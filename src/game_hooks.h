@@ -45,6 +45,49 @@ struct FrameSnapshot {
     std::vector<DamagePopup> popups;
 };
 
+enum class EnablePatchStatus {
+    NotFound,
+    UnpatchedRel8,
+    UnpatchedRel32,
+    AlreadyPatched,
+};
+
+struct ResolvedGameLayout {
+    uint32_t  gameDllSizeOfImage   = 0;
+    uint32_t  gameDllTimeDateStamp = 0;
+
+    uintptr_t hudVtable            = 0;
+    int       hudOnUpdateSlot      = -1;
+    uint8_t*  fnHudOnUpdate        = nullptr;
+    uint8_t*  fnUpdateEnemyBars    = nullptr;
+    uint8_t*  fnBarUpdate          = nullptr;
+    uint8_t*  fnItemUpdate         = nullptr;
+    uintptr_t aimRoster = 0;
+    uintptr_t playerRoot = 0;
+    uint32_t playerOffset = 0;
+    bool hasScaledMax = false;
+
+    EnablePatchStatus enablePatchStatus = EnablePatchStatus::NotFound;
+    uint8_t*  enablePatchAddr      = nullptr;
+    size_t    enablePatchTestLen   = 0;
+
+    uintptr_t addrGGamePtr         = 0;
+    uint32_t  offGameSession       = 0;
+    uint32_t  offSessionCamMgr     = 0;
+    uint32_t  offCamMgrCamera      = 0;
+
+    uint32_t  offEnemyIsDeadSub    = 0x350;
+    uint32_t  offEnemyHealthMod    = 0xce8;
+    uint32_t  offEnemyHeadSub      = 0x18;
+    uint32_t  offHeadVtblSlot      = 0x1c8;
+    bool      resolvedIsDeadSub    = false;
+    bool      resolvedHealthMod    = false;
+};
+
+// Dynamically resolves gamedll_x64_rwdi.dll HUD hooks, camera chain, and AI struct offsets
+// via MSVC x64 RTTI and structural code inspection (Steam / Epic / GOG / DevTools compatible).
+bool ResolveGameLayout(uint8_t* gameBase, ResolvedGameLayout& out);
+
 bool GameHooksInit();
 void GameHooksShutdown();
 

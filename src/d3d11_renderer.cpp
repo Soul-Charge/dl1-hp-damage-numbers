@@ -80,6 +80,51 @@ static void**          g_swapChainVTable = nullptr;
 static FnPresent       g_origPresent     = nullptr;
 static FnResizeBuffers g_origResize      = nullptr;
 
+// Re-entrancy guards. The Steam overlay (and other overlays) can chain back
+// into our hooks; a mutual HkXxx <-> g_origXxx chain overflows the stack
+// (0xC00000FD). On re-entry we skip our own work and do NOT chain further,
+// which breaks any such loop.
+static thread_local bool g_inPresent = false;
+static thread_local bool g_inResize  = false;
+
+// Process-wide DXGI vtable coordination across sibling DL1 mods (winmm.dll,
+// msacm32.dll, etc.). Calling D3D11CreateDeviceAndSwapChain AFTER another mod
+// has already patched IDXGISwapChain::vtable[8] causes Steam's
+// gameoverlayrenderer64.dll to intercept the dummy creation and capture the
+// already-patched mod hook as Steam's "original Present", creating a
+// Present -> mod -> dxgi -> Steam -> mod cycle that our re-entrancy guard
+// turns into 0-frame black screen. Sharing the discovered vtable pointer under
+// a per-process mutex guarantees D3D11CreateDeviceAndSwapChain runs AT MOST
+// ONCE while vtable[8]/[13] are still unpatched.
+static void** TryReadSharedSwapChainVTable() {
+    char buf[64] = {};
+    DWORD n = GetEnvironmentVariableA("DL1_MOD_DXGI_VTBL", buf, static_cast<DWORD>(sizeof(buf)));
+    if (n == 0 || n >= sizeof(buf)) return nullptr;
+    unsigned long pid = 0;
+    unsigned long long ptr = 0;
+    if (sscanf(buf, "%lu:%llx", &pid, &ptr) != 2) return nullptr;
+    if (pid != GetCurrentProcessId() || ptr == 0) return nullptr;
+    void* raw = reinterpret_cast<void*>(static_cast<uintptr_t>(ptr));
+    MEMORY_BASIC_INFORMATION mbi = {};
+    if (!VirtualQuery(raw, &mbi, sizeof(mbi))) return nullptr;
+    if (mbi.State != MEM_COMMIT) return nullptr;
+    DWORD prot = mbi.Protect & 0xFFu;
+    if (prot != PAGE_READONLY && prot != PAGE_READWRITE &&
+        prot != PAGE_EXECUTE_READ && prot != PAGE_EXECUTE_READWRITE) {
+        return nullptr;
+    }
+    return reinterpret_cast<void**>(raw);
+}
+
+static void PublishSharedSwapChainVTable(void** vtbl) {
+    if (!vtbl) return;
+    char buf[64] = {};
+    snprintf(buf, sizeof(buf), "%lu:%llx",
+             static_cast<unsigned long>(GetCurrentProcessId()),
+             static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(vtbl)));
+    SetEnvironmentVariableA("DL1_MOD_DXGI_VTBL", buf);
+}
+
 // ---- Renderer resources ----
 static ID3D11Device*             g_device   = nullptr;
 static ID3D11DeviceContext*      g_ctx      = nullptr;
@@ -588,7 +633,7 @@ static void RenderOverlayContent(const FrameSnapshot& snap, float dt) {
                 char hpBuf[64];
                 int curInt = static_cast<int>(ceilf(e.curHP - 0.01f));
                 if (curInt < 0) curInt = 0;
-                int maxInt = static_cast<int>(floorf(e.maxHP + 0.5f));
+                int maxInt = (std::max)(curInt, static_cast<int>(ceilf(e.maxHP - 0.01f)));
                 if (g_cfg.showPercent) {
                     int pct = static_cast<int>(floorf(hpRatio * 100.0f + 0.5f));
                     snprintf(hpBuf, sizeof(hpBuf), "%d / %d (%d%%)", curInt, maxInt, pct);
@@ -808,6 +853,15 @@ static void HandleHotkeys() {
 }
 
 static HRESULT STDMETHODCALLTYPE HkPresent(IDXGISwapChain* sc, UINT syncInterval, UINT flags) {
+    // Never call into an unset / self-referencing original.
+    if (!g_origPresent) return E_FAIL;
+    if (g_origPresent == reinterpret_cast<FnPresent>(&HkPresent)) return E_FAIL;
+    // Re-entrant call (another overlay chained back into us): skip rendering
+    // and skip chaining further so the recursion loop cannot overflow the stack.
+    if (g_inPresent) return S_OK;
+
+    g_inPresent = true;
+
     if (g_qpf.QuadPart == 0) {
         QueryPerformanceFrequency(&g_qpf);
         QueryPerformanceCounter(&g_lastFrame);
@@ -826,81 +880,159 @@ static HRESULT STDMETHODCALLTYPE HkPresent(IDXGISwapChain* sc, UINT syncInterval
         FlushVertices();
     }
 
-    return g_origPresent(sc, syncInterval, flags);
+    HRESULT hr = g_origPresent(sc, syncInterval, flags);
+    g_inPresent = false;
+    return hr;
 }
 
 static HRESULT STDMETHODCALLTYPE HkResizeBuffers(IDXGISwapChain* sc, UINT bufferCount,
                                                   UINT width, UINT height,
                                                   DXGI_FORMAT newFormat, UINT swapChainFlags) {
+    // Never call into an unset / self-referencing original.
+    if (!g_origResize) return E_FAIL;
+    if (g_origResize == reinterpret_cast<FnResizeBuffers>(&HkResizeBuffers)) return E_FAIL;
+    // Re-entrant call (another overlay chained back into us): no ReleaseRTV()
+    // and no chaining further -> breaks the HkResizeBuffers <-> g_origResize
+    // recursion that used to blow the stack on the first window resize.
+    if (g_inResize) return S_OK;
+
+    g_inResize = true;
     ReleaseRTV();
-    return g_origResize(sc, bufferCount, width, height, newFormat, swapChainFlags);
+    HRESULT hr = g_origResize(sc, bufferCount, width, height, newFormat, swapChainFlags);
+    g_inResize = false;
+    return hr;
 }
 
 } // namespace
 
 bool D3D11OverlayInit() {
-    // Create a hidden dummy window + D3D11 swapchain to obtain the active IDXGISwapChain vtable.
-    WNDCLASSEXA wc = {};
-    wc.cbSize        = sizeof(wc);
-    wc.lpfnWndProc   = DefWindowProcA;
-    wc.hInstance     = GetModuleHandleA(nullptr);
-    wc.lpszClassName = "DL1HpDmgDummyWnd";
-    RegisterClassExA(&wc);
+    char mtxName[64] = {};
+    snprintf(mtxName, sizeof(mtxName), "Local\\DL1_Mod_DXGI_VTable_Init_%lu",
+             static_cast<unsigned long>(GetCurrentProcessId()));
+    HANDLE hMtx = CreateMutexA(nullptr, FALSE, mtxName);
+    if (hMtx) WaitForSingleObject(hMtx, 15000);
 
-    HWND hwnd = CreateWindowExA(0, wc.lpszClassName, "", WS_OVERLAPPEDWINDOW,
-                                0, 0, 100, 100, nullptr, nullptr, wc.hInstance, nullptr);
-    if (!hwnd) return false;
+    bool reusedShared = false;
+    g_swapChainVTable = TryReadSharedSwapChainVTable();
+    if (g_swapChainVTable) {
+        reusedShared = true;
+        LogPrintf("Reused shared IDXGISwapChain vtable %p (skipped dummy D3D11CreateDeviceAndSwapChain).",
+                  g_swapChainVTable);
+    } else {
+        // Create a hidden dummy window + D3D11 swapchain to obtain the active IDXGISwapChain vtable.
+        WNDCLASSEXA wc = {};
+        wc.cbSize        = sizeof(wc);
+        wc.lpfnWndProc   = DefWindowProcA;
+        wc.hInstance     = GetModuleHandleA(nullptr);
+        wc.lpszClassName = "DL1HpDmgDummyWnd";
+        RegisterClassExA(&wc);
 
-    DXGI_SWAP_CHAIN_DESC sd = {};
-    sd.BufferCount       = 1;
-    sd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-    sd.BufferUsage       = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-    sd.OutputWindow      = hwnd;
-    sd.SampleDesc.Count  = 1;
-    sd.Windowed          = TRUE;
-    sd.SwapEffect        = DXGI_SWAP_EFFECT_DISCARD;
+        HWND hwnd = CreateWindowExA(0, wc.lpszClassName, "", WS_OVERLAPPEDWINDOW,
+                                    0, 0, 100, 100, nullptr, nullptr, wc.hInstance, nullptr);
+        if (!hwnd) {
+            UnregisterClassA(wc.lpszClassName, wc.hInstance);
+            if (hMtx) { ReleaseMutex(hMtx); CloseHandle(hMtx); }
+            return false;
+        }
 
-    IDXGISwapChain* dummySC = nullptr;
-    ID3D11Device* dummyDev = nullptr;
-    ID3D11DeviceContext* dummyCtx = nullptr;
-    D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
+        DXGI_SWAP_CHAIN_DESC sd = {};
+        sd.BufferCount       = 1;
+        sd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        sd.BufferUsage       = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        sd.OutputWindow      = hwnd;
+        sd.SampleDesc.Count  = 1;
+        sd.Windowed          = TRUE;
+        sd.SwapEffect        = DXGI_SWAP_EFFECT_DISCARD;
 
-    HRESULT hr = D3D11CreateDeviceAndSwapChain(
-        nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0,
-        &fl, 1, D3D11_SDK_VERSION, &sd, &dummySC, &dummyDev, nullptr, &dummyCtx);
+        IDXGISwapChain* dummySC = nullptr;
+        ID3D11Device* dummyDev = nullptr;
+        ID3D11DeviceContext* dummyCtx = nullptr;
+        D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
 
-    if (FAILED(hr) || !dummySC) {
-        LogPrintf("ERROR: Dummy D3D11CreateDeviceAndSwapChain failed (hr=0x%08X)", static_cast<unsigned>(hr));
+        HRESULT hr = D3D11CreateDeviceAndSwapChain(
+            nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0,
+            &fl, 1, D3D11_SDK_VERSION, &sd, &dummySC, &dummyDev, nullptr, &dummyCtx);
+
+        if (FAILED(hr) || !dummySC) {
+            LogPrintf("ERROR: Dummy D3D11CreateDeviceAndSwapChain failed (hr=0x%08X)", static_cast<unsigned>(hr));
+            DestroyWindow(hwnd);
+            UnregisterClassA(wc.lpszClassName, wc.hInstance);
+            if (hMtx) { ReleaseMutex(hMtx); CloseHandle(hMtx); }
+            return false;
+        }
+
+        g_swapChainVTable = *reinterpret_cast<void***>(dummySC);
+        dummySC->Release();
+        if (dummyCtx) dummyCtx->Release();
+        if (dummyDev) dummyDev->Release();
         DestroyWindow(hwnd);
         UnregisterClassA(wc.lpszClassName, wc.hInstance);
+
+        if (g_swapChainVTable) {
+            PublishSharedSwapChainVTable(g_swapChainVTable);
+        }
+    }
+
+    if (!g_swapChainVTable) {
+        if (hMtx) { ReleaseMutex(hMtx); CloseHandle(hMtx); }
         return false;
     }
 
-    g_swapChainVTable = *reinterpret_cast<void***>(dummySC);
-    dummySC->Release();
-    if (dummyCtx) dummyCtx->Release();
-    if (dummyDev) dummyDev->Release();
-    DestroyWindow(hwnd);
-    UnregisterClassA(wc.lpszClassName, wc.hInstance);
+    // ---------------------------------------------------------------------
+    // Capture the ORIGINAL entries BEFORE writing our detours.
+    // Writing first would leave a window in which the vtable already points at
+    // our hooks while g_origPresent / g_origResize are still null (null call)
+    // or already point at another overlay's hook (mutual recursion).
+    // The Steam overlay hooks first (we wait for the game window), so the
+    // captured originals are the overlay's hooks and the chain stays acyclic:
+    //   game -> HkPresent -> g_origPresent (overlay) -> dxgi!Present
+    // ---------------------------------------------------------------------
+    void* myPresent = reinterpret_cast<void*>(&HkPresent);
+    void* myResize  = reinterpret_cast<void*>(&HkResizeBuffers);
 
-    if (!g_swapChainVTable) return false;
+    void* slotPresent = g_swapChainVTable[8];
+    void* slotResize  = g_swapChainVTable[13];
 
-    void* origPres = nullptr;
-    void* origRes  = nullptr;
-    bool ok1 = PatchVTableSlot(g_swapChainVTable, 8,  reinterpret_cast<void*>(&HkPresent), &origPres);
-    bool ok2 = PatchVTableSlot(g_swapChainVTable, 13, reinterpret_cast<void*>(&HkResizeBuffers), &origRes);
-    g_origPresent = reinterpret_cast<FnPresent>(origPres);
-    g_origResize  = reinterpret_cast<FnResizeBuffers>(origRes);
+    bool ok1 = true;
+    bool ok2 = true;
 
-    LogPrintf("Hooked IDXGISwapChain vtable %p: Present=%p (%d) ResizeBuffers=%p (%d)",
-              g_swapChainVTable, origPres, ok1, origRes, ok2);
-    return ok1;
+    if (slotPresent == myPresent) {
+        // Already patched by us - never re-patch and never chain onto ourselves.
+        LogPrintf("IDXGISwapChain vtable: Present slot already holds our hook, skipping.");
+        if (!g_origPresent) ok1 = false;
+    } else {
+        g_origPresent = reinterpret_cast<FnPresent>(slotPresent); // captured before the write
+        ok1 = PatchVTableSlot(g_swapChainVTable, 8, myPresent, nullptr);
+    }
+
+    if (slotResize == myResize) {
+        LogPrintf("IDXGISwapChain vtable: ResizeBuffers slot already holds our hook, skipping.");
+        if (!g_origResize) ok2 = false;
+    } else {
+        g_origResize = reinterpret_cast<FnResizeBuffers>(slotResize); // captured before the write
+        ok2 = PatchVTableSlot(g_swapChainVTable, 13, myResize, nullptr);
+    }
+
+    LogPrintf("Hooked IDXGISwapChain vtable %p (shared=%d): Present slot %p -> %p (orig %p, ok=%d) "
+              "ResizeBuffers slot %p -> %p (orig %p, ok=%d)",
+              g_swapChainVTable, reusedShared ? 1 : 0, slotPresent, myPresent,
+              reinterpret_cast<void*>(g_origPresent), ok1,
+              slotResize, myResize,
+              reinterpret_cast<void*>(g_origResize), ok2);
+    if (hMtx) { ReleaseMutex(hMtx); CloseHandle(hMtx); }
+    return ok1 && ok2;
 }
 
 void D3D11OverlayShutdown() {
     if (g_swapChainVTable) {
-        if (g_origPresent) PatchVTableSlot(g_swapChainVTable, 8, reinterpret_cast<void*>(g_origPresent), nullptr);
-        if (g_origResize)  PatchVTableSlot(g_swapChainVTable, 13, reinterpret_cast<void*>(g_origResize), nullptr);
+        // Only restore slots that still point at OUR hooks - never clobber a
+        // hook another overlay installed after us.
+        if (g_origPresent && g_swapChainVTable[8] == reinterpret_cast<void*>(&HkPresent)) {
+            PatchVTableSlot(g_swapChainVTable, 8, reinterpret_cast<void*>(g_origPresent), nullptr);
+        }
+        if (g_origResize && g_swapChainVTable[13] == reinterpret_cast<void*>(&HkResizeBuffers)) {
+            PatchVTableSlot(g_swapChainVTable, 13, reinterpret_cast<void*>(g_origResize), nullptr);
+        }
     }
     ReleaseAllResources();
 }

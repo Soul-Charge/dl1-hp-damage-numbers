@@ -1,4 +1,4 @@
-# Nexus Mods 双语发布文案（v1.0.1，直接复制粘贴）
+# Nexus Mods 双语发布文案（v1.1.0，直接复制粘贴）
 
 ## 1. Mod Name
 ```text
@@ -16,7 +16,7 @@ Displays exact enemy HP numbers (HP/MaxHP) on sleek RPG health bars & animated f
 [size=4][b]Enemy Health Bar Numbers & Floating Damage Numbers[/b][/size]
 [size=3][b]消逝的光芒 1 — 敌人血条精确数值 & 攻击伤害飘字模组（中英双语内置）[/b][/size]
 
-A lightweight, native DirectX 11 overlay mod for [b]Dying Light (Steam 1.55, 64-bit)[/b] that adds [b]exact enemy HP numbers[/b] alongside a clean RPG health bar and [b]real-time floating damage numbers[/b] whenever you hit an enemy.
+A lightweight, native DirectX 11 overlay mod for [b]Dying Light (64-bit — Steam / Epic Games / GOG)[/b] that adds [b]exact enemy HP numbers[/b] alongside a clean RPG health bar and [b]real-time floating damage numbers[/b] whenever you hit an enemy.
 [i]Built-in English & Simplified Chinese support (auto-detects your Windows language, or configure [font=Courier New]language=en/zh[/font] in INI).[/i]
 
 [i]中文说明请向下滚动查看 ↓[/i]
@@ -60,14 +60,14 @@ All hotkeys, bar dimensions, thresholds, font scales, distance limits, and linge
 [list]
 [*]Standalone — no [font=Courier New].pak[/font] edits, no ReShade or crinloader required.
 [*]100% compatible with [b]ReShade[/b] ([font=Courier New]dxgi.dll[/font]), [b]crinloader[/b] ([font=Courier New]dsound.dll[/font]), [b]DLMM[/b], and all [font=Courier New].pak[/font] mods (uses [font=Courier New]winmm.dll[/font] proxy).
-[*]Tested on [b]Dying Light 1.55 (Steam, 64-bit)[/b].
+[*]Supports [b]Steam, Epic Games, and GOG (64-bit)[/b] builds via runtime RTTI & structural offset resolution (no hardcoded [font=Courier New]gamedll_x64_rwdi.dll[/font] RVAs). Verified on Steam 1.55; Epic/GOG feedback welcome!
 [*][color=#ff6b6b][b]VAC Notice:[/b][/color] Single-player or private co-op with VAC disabled ONLY. Do not use on VAC-secured public servers.
 [/list]
 
 [line]
 [size=4][b]简体中文说明[/b][/size]
 
-专为《消逝的光芒 1》（Steam 1.55 64位）打造的原生 DirectX 11 覆盖层模组，为敌人血条加上[b]精确血量数字[/b]并在攻击命中时实时弹出[b]伤害跳字[/b]。模组内置中英双语支持，默认根据系统语言自动切换（也可在配置文件中手动指定 [font=Courier New]language=zh[/font] 或 [font=Courier New]en[/font]）。
+专为《消逝的光芒 1》（64位 — Steam / Epic Games / GOG）打造的原生 DirectX 11 覆盖层模组，为敌人血条加上[b]精确血量数字[/b]并在攻击命中时实时弹出[b]伤害跳字[/b]。模组内置中英双语支持，默认根据系统语言自动切换（也可在配置文件中手动指定 [font=Courier New]language=zh[/font] 或 [font=Courier New]en[/font]）。
 
 [size=3][b]主要特性[/b][/size]
 [list]
@@ -104,8 +104,14 @@ All hotkeys, bar dimensions, thresholds, font scales, distance limits, and linge
 [url=https://github.com/Soul-Charge/dl1-hp-damage-numbers]GitHub Repository — Soul-Charge/dl1-hp-damage-numbers[/url]
 ```
 
-## 4. Changelog (v1.0.1)
+## 4. Changelog (v1.1.0)
 ```text
+v1.1.0
+- Added Epic Games & GOG compatibility: replaced all hardcoded Steam 1.55 `gamedll_x64_rwdi.dll` RVAs with runtime MSVC x64 RTTI & structural code resolution (dynamically locates `HudEnemyHp::OnUpdate`, standalone enable patch, `CHudEnemyHpItem::Update`, `g_pGame` camera chain, and AI `IsDead()` / `HealthModule` offsets).
+- Resolved `IUIElement::SetVisible` directly from `engine_x64_rwdi.dll` exports instead of a hardcoded IAT RVA.
+- Replaced fixed prologue byte checks with a safe x64 instruction-length decoder for inline hooks.
+- Improved crinloader patch detection and diagnostic logging in `dl1_hp_damage.log`.
+
 v1.0.1
 - Added built-in English / Simplified Chinese bilingual support (auto-detects Windows UI language, or force via `language=auto|en|zh` in dl1_hp_damage.ini).
 - Added bilingual (EN/CN) comments in dl1_hp_damage.ini and README.txt.
