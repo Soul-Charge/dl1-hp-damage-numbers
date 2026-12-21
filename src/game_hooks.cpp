@@ -10,9 +10,11 @@
 
 // Hook callbacks can arrive between Present calls, including during device loss.
 static std::atomic<unsigned> s_hud{0}, s_damage{0}, s_resolved{0}, s_hits{0}, s_spawned{0};
+static std::atomic<unsigned> s_scans{0}, s_targets{0}, s_fallback{0}, s_deltas{0};
 BowEvents TakeBowEvents() {
     return {s_hud.exchange(0), s_damage.exchange(0), s_resolved.exchange(0),
-            s_hits.exchange(0), s_spawned.exchange(0)};
+            s_hits.exchange(0), s_spawned.exchange(0), s_scans.exchange(0),
+            s_targets.exchange(0), s_fallback.exchange(0), s_deltas.exchange(0)};
 }
 
 // ---- Engine & GameDLL types ----
@@ -33,6 +35,7 @@ static FnSetVisible        g_fnSetVisible        = nullptr;
 
 static InlineHook g_hookHudHp;
 static InlineHook g_hookTakeDamage;
+static InlineHook g_hookBars;
 
 static SRWLOCK g_stateLock = SRWLOCK_INIT;
 static std::unordered_map<uintptr_t, TrackedEnemy> g_enemies;
@@ -208,6 +211,21 @@ static void SafeHideVanillaWidgets(void* item) {
     }
 }
 
+// MSVC x64 secondary interfaces need not be at +0x28. Only accept a
+// self-consistent complete object locator in the loaded game module.
+static uintptr_t CompleteGameObject(uintptr_t sub) {
+    const auto base = reinterpret_cast<uintptr_t>(g_gameDllBase);
+    const auto size = g_layout.gameDllSizeOfImage;
+    uintptr_t vt = 0, col = 0;
+    if (!base || size < 24 || !SafeReadPtr(sub, vt) || vt - base >= size ||
+        vt < base + 8 || !SafeReadPtr(vt - 8, col) || col - base > size - 24) return 0;
+    __try {
+        const auto* p = reinterpret_cast<const uint32_t*>(col);
+        if (p[0] != 1 || p[2] != 0 || p[5] != col - base || p[1] > 0x4000) return 0;
+        return sub - p[1];
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
+}
+
 // Resolves CAI* from IControlObject* passed to engine TakeDamage.
 // Engine IControlObject::TakeDamage accesses gameObj = *(*(controlObj + 0x8) + 0xa0).
 // We validate with SafeReadEnemyHealth (which verifies HealthModule::owner == candidate).
@@ -215,24 +233,17 @@ static bool ResolveEnemyFromControlObj(void* controlObj, uintptr_t& outEnemy,
                                        float& outCurHP, float& outMaxHP) {
     if (!controlObj) return false;
     uintptr_t ctrl = reinterpret_cast<uintptr_t>(controlObj);
-    uintptr_t candidates[4] = {0, 0, 0, 0};
-    int count = 0;
-
-    uintptr_t inner = 0;
-    if (SafeReadPtr(ctrl + 0x8, inner) && inner > 0x10000) {
-        uintptr_t gameObj = 0;
-        if (SafeReadPtr(inner + 0xa0, gameObj) && gameObj > 0x10000) {
-            candidates[count++] = gameObj;
-            if (gameObj > 0x28) candidates[count++] = gameObj - 0x28;
-        }
-    }
-    if (ctrl > 0x28) candidates[count++] = ctrl - 0x28;
-    candidates[count++] = ctrl;
-
-    for (int i = 0; i < count; ++i) {
+    uintptr_t inner = 0, obj = 0;
+    if (SafeReadPtr(ctrl + 8, inner) && inner > 0x10000)
+        SafeReadPtr(inner + 0xa0, obj);
+    const uintptr_t candidates[] = { CompleteGameObject(obj), CompleteGameObject(ctrl),
+        CompleteGameObject(inner),
+        obj, ctrl, obj > 0x28 ? obj - 0x28 : 0, ctrl > 0x28 ? ctrl - 0x28 : 0,
+        obj > 0x18 ? obj - 0x18 : 0, ctrl > 0x18 ? ctrl - 0x18 : 0 };
+    for (auto candidate : candidates) {
         float c = 0.0f, m = 0.0f;
-        if (SafeReadEnemyHealth(candidates[i], c, m)) {
-            outEnemy = candidates[i];
+        if (SafeReadEnemyHealth(candidate, c, m)) {
+            outEnemy = candidate;
             outCurHP = c;
             outMaxHP = m;
             return true;
@@ -311,11 +322,9 @@ static void __fastcall HkTakeDamage(void* controlObj, const void* dmgInfo) {
     if (isEnemyAI && hpBefore > 0.01f) {
         float hpAfter = hpBefore;
         float maxHPAfter = maxHPBefore;
+        if (!SafeReadEnemyHealth(enemy, hpAfter, maxHPAfter)) return;
         bool deadNow = SafeIsEnemyDead(enemy);
-        if (deadNow || !SafeReadEnemyHealth(enemy, hpAfter, maxHPAfter)) {
-            hpAfter = 0.0f;
-            deadNow = true;
-        }
+        if (deadNow) hpAfter = 0.0f;
         if (hpAfter < 0.0f) hpAfter = 0.0f;
 
         float dealt = hpBefore - hpAfter;
@@ -341,13 +350,114 @@ static void __fastcall HkTakeDamage(void* controlObj, const void* dmgInfo) {
                 if (entry.deathTime == 0.0) entry.deathTime = now;
             }
 
-            if (hasPos && dealt >= g_cfg.minDamage) {
+            if (hasPos && dealt >= g_cfg.minDamage && now - entry.lastPopupTime > 0.04) {
                 SpawnDamagePopupLocked(pos, dealt, entry.maxHP, deadNow || hpAfter <= 0.01f);
                 entry.lastPopupTime = now;
             }
             ReleaseSRWLockExclusive(&g_stateLock);
         }
     }
+}
+
+// Observe the game's aim selection before UpdateEnemyBars filters the target.
+// Keep a separate, one-update HP history for delayed damage where neither the
+// item callback nor the synchronous TakeDamage delta is available.
+struct HpSample { uintptr_t module; float hp; unsigned generation; };
+static thread_local std::unordered_map<uintptr_t, HpSample> s_previous;
+static thread_local double s_lastScan = 0;
+static thread_local unsigned s_generation = 0;
+
+static bool ReadRoster(uintptr_t& data, unsigned& count) {
+    __try {
+        auto addr = g_layout.aimRoster;
+        if (!addr) return false;
+        data = *reinterpret_cast<const uintptr_t*>(addr);
+        count = *reinterpret_cast<const unsigned*>(addr + 8);
+        return data >= 0x10000 && count > 0 && count <= 2048;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+static void ObserveEnemy(uintptr_t enemy, bool aimed, float hp, float mx,
+                         float previous, double now) {
+    Vec3 pos{};
+    if (!SafeGetEnemyHeadPos(enemy, pos)) return;
+    const bool dead = hp <= 0.01f || SafeIsEnemyDead(enemy);
+    if (dead) hp = 0;
+    if (dead && previous <= 0.01f) return;
+    AcquireSRWLockExclusive(&g_stateLock);
+    auto it = g_enemies.find(enemy);
+    if (it != g_enemies.end()) {
+        // HUD, TakeDamage or Present may already have consumed this change.
+        if (it->second.isDead) {
+            ReleaseSRWLockExclusive(&g_stateLock);
+            return;
+        }
+        previous = it->second.curHP;
+    }
+    const float loss = previous - hp;
+    if (aimed || loss >= g_cfg.minDamage) {
+        auto& e = g_enemies[enemy];
+        if (!e.enemyPtr) {
+            e.enemyPtr = enemy;
+            e.displayHP = (std::max)(previous, hp);
+        }
+        e.curHP = hp;
+        e.maxHP = (std::max)(e.maxHP, (std::max)(mx, e.displayHP));
+        e.worldPos = pos;
+        if (aimed) { e.lastAimedTime = now; ++s_fallback; }
+        if (dead) { e.isDead = true; e.deathTime = now; }
+        if (loss >= g_cfg.minDamage && now - e.lastPopupTime > 0.04) {
+            SpawnDamagePopupLocked(pos, loss, e.maxHP, dead);
+            e.lastPopupTime = e.lastDamageTime = now;
+            ++s_deltas;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_stateLock);
+}
+
+static void SampleAimRoster(uintptr_t target) {
+    ++s_scans;
+    if (target) ++s_targets;
+    uintptr_t data = 0;
+    unsigned count = 0;
+    const double now = GetNowSeconds();
+    if (!g_cfg.enabled || now - s_lastScan > 0.25) s_previous.clear();
+    if (!g_cfg.enabled) return;
+    s_lastScan = now;
+    ++s_generation;
+    bool foundTarget = false;
+    if (ReadRoster(data, count)) {
+        for (unsigned i = 0; i < count; ++i) {
+            uintptr_t ai = 0, module = 0;
+            float hp = 0, mx = 0;
+            if (!SafeReadPtr(data + i * sizeof(uintptr_t), ai) ||
+                !SafeReadEnemyHealth(ai, hp, mx) ||
+                !SafeReadPtr(ai + g_layout.offEnemyHealthMod, module)) continue;
+            auto& sample = s_previous[ai];
+            const float before = sample.module == module && sample.generation + 1 == s_generation
+                ? sample.hp : hp;
+            sample = {module, hp, s_generation};
+            const bool aimed = ai == target;
+            foundTarget |= aimed;
+            if (!aimed && before - hp < g_cfg.minDamage) continue;
+            ObserveEnemy(ai, aimed, hp, mx, before, now);
+        }
+    }
+    for (auto it = s_previous.begin(); it != s_previous.end();) {
+        if (it->second.generation != s_generation) it = s_previous.erase(it);
+        else ++it;
+    }
+    // Primary aim selection can include an enemy absent from the alternate list.
+    float hp = 0, mx = 0;
+    if (target && !foundTarget && SafeReadEnemyHealth(target, hp, mx))
+        ObserveEnemy(target, true, hp, mx, hp, now);
+}
+
+using FnBars = void (__fastcall*)(void*, uintptr_t, bool, bool, bool);
+static void __fastcall HkBars(void* hud, uintptr_t target, bool indirect, bool show, bool extra) {
+    auto orig = reinterpret_cast<FnBars>(g_hookBars.trampoline);
+    orig(hud, target, indirect, show, extra);
+    SampleAimRoster(target);
 }
 
 // ---- Dynamic RTTI & Structural Code Resolver (Steam / Epic / GOG / DevTools) ----
@@ -942,6 +1052,31 @@ static bool ParseBarUpdate(const PeImageView& pe, uint8_t* fn, ResolvedGameLayou
     return out.fnItemUpdate != nullptr;
 }
 
+// Follow the alternate aim query feeding the five-argument bars call. Validate
+// both RIP references and the pointer-array stride before using the roster.
+static uintptr_t FindAimRoster(const PeImageView& pe, const ResolvedGameLayout& layout) {
+    auto fn = layout.fnHudOnUpdate;
+    const size_t n = pe.CodeAvail(fn, 0x400);
+    for (size_t i = 0; i + 34 <= n; ++i) {
+        auto p = fn + i;
+        if (p[0] != 0xe8 || p[29] != 0xe8 ||
+            p + 34 + ReadI32(p + 30) != layout.fnUpdateEnemyBars ||
+            memcmp(p + 18, "\x48\x8b\xd7\x40\x88\x74\x24\x20", 8)) continue;
+        auto query = p + 5 + ReadI32(p + 1);
+        const size_t m = pe.CodeAvail(query, 0x100);
+        for (size_t j = 0; j + 32 <= m; ++j) {
+            auto q = query + j;
+            if (memcmp(q, "\x48\x8b\x1d", 3) || memcmp(q + 10, "\x8b\x05", 2) ||
+                memcmp(q + 28, "\x48\x8d\x0c\xc3", 4)) continue;
+            auto data = reinterpret_cast<uintptr_t>(q + 7) + ReadI32(q + 3);
+            auto count = reinterpret_cast<uintptr_t>(q + 16) + ReadI32(q + 12);
+            if (count == data + 8 && pe.IsInWritableData(data) &&
+                pe.IsInWritableData(count + 3)) return data;
+        }
+    }
+    return 0;
+}
+
 static bool ResolveGameLayoutSEH(uint8_t* gameBase, ResolvedGameLayout& out) {
     __try {
         PeImageView pe;
@@ -978,6 +1113,7 @@ static bool ResolveGameLayoutSEH(uint8_t* gameBase, ResolvedGameLayout& out) {
 
         if (!ParseUpdateEnemyBars(pe, out.fnUpdateEnemyBars, out)) return false;
         ParseBarUpdate(pe, out.fnBarUpdate, out);
+        out.aimRoster = FindAimRoster(pe, out);
         return out.fnItemUpdate != nullptr || out.addrGGamePtr != 0;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
@@ -1122,6 +1258,13 @@ bool GameHooksInit() {
         }
     }
 
+    if (g_layout.aimRoster && g_layout.resolvedHealthMod) {
+        auto fn = g_layout.fnUpdateEnemyBars;
+        size_t len = ComputeSafeHookStolenLen(fn, 14, 40);
+        if (len >= 14) InstallInlineHook(g_hookBars, fn, &HkBars, len);
+    }
+    LogPrintf("BOW aim roster=+0x%x observer=%d",
+              rvaOf(reinterpret_cast<void*>(g_layout.aimRoster)), g_hookBars.installed);
     if (!g_layout.addrGGamePtr) {
         LogPrintf("WARN: Active camera global (g_pGame) not resolved - 3D overlay projection unavailable.");
     }
@@ -1130,6 +1273,7 @@ bool GameHooksInit() {
 }
 
 void GameHooksShutdown() {
+    RemoveInlineHook(g_hookBars);
     RemoveInlineHook(g_hookTakeDamage);
     RemoveInlineHook(g_hookHudHp);
     AcquireSRWLockExclusive(&g_stateLock);

@@ -584,17 +584,19 @@ static void UpdateBowWindow() {
     const auto ev = TakeBowEvents();
     LogPrintf("BOW segment=%u ms=%llu enabled=%d barsOn=%d popsOn=%d frames=%u ready=%u cam=%u invalid=%u "
               "hud=%u damage=%u resolved=%u hits=%u spawned=%u peakEnemies=%zu peakPops=%zu "
-              "far=%u barProj=%u/%u popProj=%u/%u drawCalls=%u mapErrors=%u",
+              "far=%u barProj=%u/%u popProj=%u/%u drawCalls=%u mapErrors=%u "
+              "scans=%u targets=%u aim=%u rosterHits=%u",
               marker, now-start, g_cfg.enabled, g_cfg.showHealthBar, g_cfg.showDamageNumbers,
               diag.frames, diag.ready, diag.camera, diag.invalid, ev.hud, ev.damage,
               ev.resolved, ev.hits, ev.spawned, diag.enemies, diag.popups, diag.farBars,
-              diag.barsOK, diag.bars, diag.popsOK, diag.pops, diag.draws, diag.mapErrors);
+              diag.barsOK, diag.bars, diag.popsOK, diag.pops, diag.draws, diag.mapErrors,
+              ev.scans, ev.targets, ev.fallback, ev.deltas);
     if (mark) {
         ++marker;
         LogPrintf("BOW MARK %u", marker);
     }
-    snprintf(diagLine, sizeof(diagLine), "BOW #%u  Cam %u/%u  Enemy %zu  Hits %u  Bar %u/%u  Pop %u/%u",
-             marker, diag.camera, diag.frames, diag.enemies, ev.hits,
+    snprintf(diagLine, sizeof(diagLine), "BOW #%u  Aim %u/%u  Enemy %zu  Spawn %u  Bar %u/%u  Pop %u/%u",
+             marker, ev.fallback, ev.scans, diag.enemies, ev.spawned,
              diag.barsOK, diag.bars, diag.popsOK, diag.pops);
     diag = {};
     start = now;
