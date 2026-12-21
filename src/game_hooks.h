@@ -40,6 +40,7 @@ struct DamagePopup {
 struct BowEvents {
     unsigned hud, damage, resolved, hits, spawned;
     unsigned scans, targets, fallback, deltas;
+    unsigned candidates, blocked, picked;
 };
 BowEvents TakeBowEvents();
 
@@ -69,6 +70,9 @@ struct ResolvedGameLayout {
     uint8_t*  fnBarUpdate          = nullptr;
     uint8_t*  fnItemUpdate         = nullptr;
     uintptr_t aimRoster = 0;
+    uintptr_t playerRoot = 0;
+    uint32_t playerOffset = 0;
+    bool hasScaledMax = false;
 
     EnablePatchStatus enablePatchStatus = EnablePatchStatus::NotFound;
     uint8_t*  enablePatchAddr      = nullptr;

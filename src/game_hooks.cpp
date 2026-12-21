@@ -11,10 +11,12 @@
 // Hook callbacks can arrive between Present calls, including during device loss.
 static std::atomic<unsigned> s_hud{0}, s_damage{0}, s_resolved{0}, s_hits{0}, s_spawned{0};
 static std::atomic<unsigned> s_scans{0}, s_targets{0}, s_fallback{0}, s_deltas{0};
+static std::atomic<unsigned> s_candidates{0}, s_blocked{0}, s_picked{0};
 BowEvents TakeBowEvents() {
     return {s_hud.exchange(0), s_damage.exchange(0), s_resolved.exchange(0),
             s_hits.exchange(0), s_spawned.exchange(0), s_scans.exchange(0),
-            s_targets.exchange(0), s_fallback.exchange(0), s_deltas.exchange(0)};
+            s_targets.exchange(0), s_fallback.exchange(0), s_deltas.exchange(0),
+            s_candidates.exchange(0), s_blocked.exchange(0), s_picked.exchange(0)};
 }
 
 // ---- Engine & GameDLL types ----
@@ -341,7 +343,8 @@ static void __fastcall HkTakeDamage(void* controlObj, const void* dmgInfo) {
                 entry.displayHP = hpBefore;
             }
             entry.curHP = hpAfter;
-            entry.maxHP = (maxHPAfter > 0.0f) ? maxHPAfter : maxHPBefore;
+            // A hit can arrive after aim was lost. Preserve the scaled HUD maximum.
+            entry.maxHP = (std::max)({entry.maxHP, hpBefore, maxHPBefore, maxHPAfter});
             if (hasPos) entry.worldPos = pos;
             entry.lastDamageTime = now;
             if (deadNow || hpAfter <= 0.01f) {
@@ -377,6 +380,21 @@ static bool ReadRoster(uintptr_t& data, unsigned& count) {
     } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 
+// The stock HUD asks the AI for its scaled maximum (slot 0x148, argument -1).
+// Only use this on validated live roster entries on the HUD thread.
+static float ScaledMaximum(uintptr_t ai, float hp, float fallback) {
+    if (!g_layout.hasScaledMax) return fallback;
+    __try {
+        using MaxFn = float (__fastcall*)(uintptr_t, int);
+        auto vt = *reinterpret_cast<uintptr_t*>(ai);
+        auto fn = *reinterpret_cast<MaxFn*>(vt + 0x148);
+        if (reinterpret_cast<uintptr_t>(fn) - reinterpret_cast<uintptr_t>(g_gameDllBase)
+                >= g_layout.gameDllSizeOfImage) return fallback;
+        const float mx = fn(ai, -1);
+        return std::isfinite(mx) && mx >= hp && mx > 0 ? mx : fallback;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return fallback; }
+}
+
 static void ObserveEnemy(uintptr_t enemy, bool aimed, float hp, float mx,
                          float previous, double now) {
     Vec3 pos{};
@@ -384,6 +402,7 @@ static void ObserveEnemy(uintptr_t enemy, bool aimed, float hp, float mx,
     const bool dead = hp <= 0.01f || SafeIsEnemyDead(enemy);
     if (dead) hp = 0;
     if (dead && previous <= 0.01f) return;
+    if (aimed && !dead) mx = ScaledMaximum(enemy, hp, mx);
     AcquireSRWLockExclusive(&g_stateLock);
     auto it = g_enemies.find(enemy);
     if (it != g_enemies.end()) {
@@ -415,6 +434,60 @@ static void ObserveEnemy(uintptr_t enemy, bool aimed, float hp, float mx,
     ReleaseSRWLockExclusive(&g_stateLock);
 }
 
+using RayFn = unsigned char (__fastcall*)(uintptr_t, unsigned char, void*, const Vec3&,
+                                         Vec3&, unsigned short, uintptr_t, unsigned, unsigned, int);
+static RayFn s_ray = nullptr;
+
+struct AimChoice {
+    uintptr_t ai = 0;
+    Vec3 point{};
+    float score = 1e9f;
+};
+
+// Project the vertical head-to-torso segment onto the two camera axes.
+// Normalizing the clip rows keeps the hit radius in metres across zoom levels.
+static void ConsiderAim(AimChoice& best, uintptr_t ai, const Vec3& head,
+                        const Mtx44& vp, const Vec3& cam) {
+    const float* m = vp.m;
+    const float sx = sqrtf(m[0]*m[0]+m[1]*m[1]+m[2]*m[2]);
+    const float sy = sqrtf(m[4]*m[4]+m[5]*m[5]+m[6]*m[6]);
+    if (!(sx > 0.001f && sy > 0.001f)) return;
+    const float x = (m[0]*head.x+m[1]*head.y+m[2]*head.z+m[3])/sx;
+    const float y = (m[4]*head.x+m[5]*head.y+m[6]*head.z+m[7])/sy;
+    const float ax = m[1]/sx, ay = m[5]/sy;
+    const float drop = std::clamp((x*ax+y*ay)/(ax*ax+ay*ay+1e-6f), 0.0f, 1.25f);
+    Vec3 p{head.x, head.y-drop, head.z};
+    const float depth = m[12]*p.x+m[13]*p.y+m[14]*p.z+m[15];
+    const float dx = p.x-cam.x, dy = p.y-cam.y, dz = p.z-cam.z;
+    const float dist = sqrtf(dx*dx+dy*dy+dz*dz);
+    if (!(depth > 0.05f && dist > 0.3f && dist <= g_cfg.maxDistance)) return;
+    const float u = x-ax*drop, v = y-ay*drop;
+    const float miss = sqrtf(u*u+v*v);
+    if (!(miss <= 0.31f + 0.005f*dist)) return;
+    const float score = miss/dist + 0.0004f*dist;
+    if (score < best.score) best = {ai, p, score};
+}
+
+static bool ClearSight(uintptr_t player, const Vec3& cam, Vec3 point) {
+    if (!s_ray || player < 0x10000) return false;
+    __try {
+        // Match the native alternate aim query's SCollision defaults and mask.
+        struct alignas(16) Collision {
+            Vec3 pos, normal;
+            uintptr_t object;
+            int index;
+            unsigned char spare[220];
+        } hit{};
+        hit.index = -1;
+        const float x = point.x-cam.x, y = point.y-cam.y, z = point.z-cam.z;
+        const float len = sqrtf(x*x+y*y+z*z);
+        if (!(len > 0.3f)) return false;
+        const float back = (std::min)(0.5f/len, 0.5f);
+        point.x -= x*back; point.y -= y*back; point.z -= z*back;
+        return !s_ray(player+0x28, 0x37, &hit, cam, point, 0, player+0x18, 0, 0, 0);
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
 static void SampleAimRoster(uintptr_t target) {
     ++s_scans;
     if (target) ++s_targets;
@@ -426,6 +499,14 @@ static void SampleAimRoster(uintptr_t target) {
     s_lastScan = now;
     ++s_generation;
     bool foundTarget = false;
+    uintptr_t root = 0, player = 0;
+    Mtx44 vp{};
+    Vec3 cam{};
+    AimChoice best;
+    const bool pick = !target && g_cfg.showHealthBar && s_ray && g_fnGetCameraPos &&
+        SafeReadPtr(g_layout.playerRoot, root) && root >= 0x10000 &&
+        SafeReadPtr(root + g_layout.playerOffset, player) && player >= 0x10000 &&
+        SafeGetActiveCamera(vp, cam);
     if (ReadRoster(data, count)) {
         for (unsigned i = 0; i < count; ++i) {
             uintptr_t ai = 0, module = 0;
@@ -439,6 +520,10 @@ static void SampleAimRoster(uintptr_t target) {
             sample = {module, hp, s_generation};
             const bool aimed = ai == target;
             foundTarget |= aimed;
+            if (pick && ai != player && hp > 0.01f) {
+                Vec3 head{};
+                if (SafeGetEnemyHeadPos(ai, head)) ConsiderAim(best, ai, head, vp, cam);
+            }
             if (!aimed && before - hp < g_cfg.minDamage) continue;
             ObserveEnemy(ai, aimed, hp, mx, before, now);
         }
@@ -449,6 +534,13 @@ static void SampleAimRoster(uintptr_t target) {
     }
     // Primary aim selection can include an enemy absent from the alternate list.
     float hp = 0, mx = 0;
+    if (best.ai && !SafeIsEnemyDead(best.ai)) {
+        ++s_candidates;
+        if (ClearSight(player, cam, best.point)) {
+            target = best.ai;
+            ++s_picked;
+        } else ++s_blocked;
+    }
     if (target && !foundTarget && SafeReadEnemyHealth(target, hp, mx))
         ObserveEnemy(target, true, hp, mx, hp, now);
 }
@@ -975,6 +1067,8 @@ static bool ParseBarUpdate(const PeImageView& pe, uint8_t* fn, ResolvedGameLayou
     // 1. Extract `offEnemyHealthMod` near `call [reg + 0x148]` (inlined OR non-inlined GetHealthModule)
     size_t posMaxHp = FindVCallDisp32(fn, avail, 0x148);
     if (posMaxHp != static_cast<size_t>(-1)) {
+        out.hasScaledMax = posMaxHp >= 16 &&
+            !memcmp(fn + posMaxHp - 16, "\xba\xff\xff\xff\xff\x48\x8b\x07\x48\x8b\xcf", 11);
         size_t winStart = (posMaxHp > 0x58) ? (posMaxHp - 0x58) : 0;
         // Case A: inlined `mov rax, [reg+offHM]; ... ucomiss xmm*, [rax+0x4C]`
         for (size_t k = posMaxHp - 4; k > winStart && !out.resolvedHealthMod; --k) {
@@ -1054,7 +1148,7 @@ static bool ParseBarUpdate(const PeImageView& pe, uint8_t* fn, ResolvedGameLayou
 
 // Follow the alternate aim query feeding the five-argument bars call. Validate
 // both RIP references and the pointer-array stride before using the roster.
-static uintptr_t FindAimRoster(const PeImageView& pe, const ResolvedGameLayout& layout) {
+static uintptr_t FindAimRoster(const PeImageView& pe, ResolvedGameLayout& layout) {
     auto fn = layout.fnHudOnUpdate;
     const size_t n = pe.CodeAvail(fn, 0x400);
     for (size_t i = 0; i + 34 <= n; ++i) {
@@ -1070,8 +1164,19 @@ static uintptr_t FindAimRoster(const PeImageView& pe, const ResolvedGameLayout& 
                 memcmp(q + 28, "\x48\x8d\x0c\xc3", 4)) continue;
             auto data = reinterpret_cast<uintptr_t>(q + 7) + ReadI32(q + 3);
             auto count = reinterpret_cast<uintptr_t>(q + 16) + ReadI32(q + 12);
-            if (count == data + 8 && pe.IsInWritableData(data) &&
-                pe.IsInWritableData(count + 3)) return data;
+            if (count != data + 8 || !pe.IsInWritableData(data) ||
+                !pe.IsInWritableData(count + 3)) continue;
+            // Recover the same local player passed to the alternate query.
+            if (i >= 22 && !memcmp(p-22, "\x48\x8b\x05", 3) &&
+                !memcmp(p-10, "\x48\x8b\xa8", 3) && !memcmp(p-3, "\x48\x8b\xcd", 3)) {
+                auto root = reinterpret_cast<uintptr_t>(p-15) + ReadI32(p-19);
+                auto offset = ReadI32(p-7);
+                if (pe.IsInWritableData(root) && offset > 0 && offset < 0x4000) {
+                    layout.playerRoot = root;
+                    layout.playerOffset = offset;
+                }
+            }
+            return data;
         }
     }
     return 0;
@@ -1258,6 +1363,11 @@ bool GameHooksInit() {
         }
     }
 
+    s_ray = reinterpret_cast<RayFn>(GetProcAddress(hEngine,
+        "?Raytrace@IGSObject@@QEAAEEPEAUSCollision@@AEBVvec3@@AEAV3@GPEAVIControlObject@@IIH@Z"));
+    LogPrintf("BOW playerRoot=+0x%x playerOffset=0x%x ray=%d scaledMax=%d",
+              rvaOf(reinterpret_cast<void*>(g_layout.playerRoot)), g_layout.playerOffset,
+              s_ray != nullptr, g_layout.hasScaledMax);
     if (g_layout.aimRoster && g_layout.resolvedHealthMod) {
         auto fn = g_layout.fnUpdateEnemyBars;
         size_t len = ComputeSafeHookStolenLen(fn, 14, 40);

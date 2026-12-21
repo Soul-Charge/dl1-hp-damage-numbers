@@ -585,12 +585,12 @@ static void UpdateBowWindow() {
     LogPrintf("BOW segment=%u ms=%llu enabled=%d barsOn=%d popsOn=%d frames=%u ready=%u cam=%u invalid=%u "
               "hud=%u damage=%u resolved=%u hits=%u spawned=%u peakEnemies=%zu peakPops=%zu "
               "far=%u barProj=%u/%u popProj=%u/%u drawCalls=%u mapErrors=%u "
-              "scans=%u targets=%u aim=%u rosterHits=%u",
+              "scans=%u targets=%u aim=%u rosterHits=%u candidates=%u blocked=%u picked=%u",
               marker, now-start, g_cfg.enabled, g_cfg.showHealthBar, g_cfg.showDamageNumbers,
               diag.frames, diag.ready, diag.camera, diag.invalid, ev.hud, ev.damage,
               ev.resolved, ev.hits, ev.spawned, diag.enemies, diag.popups, diag.farBars,
               diag.barsOK, diag.bars, diag.popsOK, diag.pops, diag.draws, diag.mapErrors,
-              ev.scans, ev.targets, ev.fallback, ev.deltas);
+              ev.scans, ev.targets, ev.fallback, ev.deltas, ev.candidates, ev.blocked, ev.picked);
     if (mark) {
         ++marker;
         LogPrintf("BOW MARK %u", marker);
@@ -674,7 +674,7 @@ static void RenderOverlayContent(const FrameSnapshot& snap, float dt) {
                 char hpBuf[64];
                 int curInt = static_cast<int>(ceilf(e.curHP - 0.01f));
                 if (curInt < 0) curInt = 0;
-                int maxInt = static_cast<int>(floorf(e.maxHP + 0.5f));
+                int maxInt = (std::max)(curInt, static_cast<int>(ceilf(e.maxHP - 0.01f)));
                 if (g_cfg.showPercent) {
                     int pct = static_cast<int>(floorf(hpRatio * 100.0f + 0.5f));
                     snprintf(hpBuf, sizeof(hpBuf), "%d / %d (%d%%)", curInt, maxInt, pct);
