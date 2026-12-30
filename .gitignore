@@ -5,3 +5,6 @@ release/
 *.ilk
 *.exp
 *.lib
+
+/temp/
+/Trash/
